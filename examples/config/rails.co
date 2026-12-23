@@ -1,44 +1,41 @@
-# Output rails backed by Wauldo. The actions are registered in Python
-# (see examples/run_example.py). `$relevant_chunks` is populated by NeMo's
-# knowledge base / retriever; if it's empty the fact-check rail returns
-# decision="annotate" (note="no_context") instead of crashing.
+# Output rails backed by Wauldo (Colang 1.0). The actions are registered in
+# config.py.
+#
+# The fact-check action finds the retrieved context by itself: $relevant_chunks
+# if set, otherwise the kb/ folder. With neither, its decision is "annotate".
 
 define flow wauldo verify output
-  $result = execute wauldo_fact_check(bot_message=$bot_message, source_context=$relevant_chunks)
+  $result = execute wauldo_fact_check(bot_message=$bot_message)
 
   if $result.decision == "refuse"
-    bot refuse unsupported answer
+    # The refusal must not be fact-checked in turn.
+    $skip_output_rails = True
+    if $result.refuse_message
+      $wauldo_refusal = $result.refuse_message
+      bot $wauldo_refusal
+    else
+      bot refuse unsupported answer
     stop
 
+  # Append to the answer. A `bot ...` line here would REPLACE it.
   if $result.decision == "annotate"
-    bot inform answer is weakly supported
+    $bot_message = $bot_message + "\n\n" + $result.annotation
 
-# Optional second rail — enable with register(rails, verify_citations=True)
-# and add "wauldo check citations" to rails.output.flows in config.yml.
+# Optional second rail: add "wauldo check citations" to rails.output.flows in
+# config.yml.
 define flow wauldo check citations
   $cite = execute wauldo_verify_citations(bot_message=$bot_message)
 
   if $cite.decision == "refuse"
+    $skip_output_rails = True
     bot refuse uncited answer
     stop
 
   if $cite.decision == "annotate"
-    bot inform answer is under cited
+    $bot_message = $bot_message + "\n\n" + $cite.annotation
 
 define bot refuse unsupported answer
   "I can't confirm that from the provided sources, so I'd rather not answer."
 
-define bot inform answer is weakly supported
-  "(Note: parts of this answer are only weakly supported by the sources.)"
-
 define bot refuse uncited answer
   "I'd rather not answer without citing sources for that."
-
-define bot inform answer is under cited
-  "(Note: parts of this answer are not backed by a cited source.)"
-
-# Relevance (0.4.0): the fact-check payload also carries $result.relevance
-# (score / verdict: relevant|partial|off_topic), computed against the user's
-# question (auto-read from $last_user_message). Gate on it with
-# PolicyThresholds(min_relevance_score=..., on_low_relevance=...) in Python —
-# or branch in the flow: if $result.relevance and $result.relevance.verdict == "off_topic"

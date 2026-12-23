@@ -121,3 +121,13 @@ def test_result_without_relevance_attribute_still_works():
     assert decide(Legacy(action="allow"), PolicyThresholds()) is RailDecision.PASS
     t = PolicyThresholds(min_relevance_score=0.7)
     assert decide(Legacy(action="allow"), t) is RailDecision.ANNOTATE
+
+
+def test_nan_never_passes_an_armed_gate():
+    nan = float("nan")
+    rate = FakeResult(action="allow", hallucination_rate=nan)
+    assert decide(rate, PolicyThresholds(max_hallucination_rate=0.4)) is RailDecision.REFUSE
+    confidence = FakeResult(action="allow", confidence=nan)
+    assert decide(confidence, PolicyThresholds(min_confidence=0.5)) is RailDecision.ANNOTATE
+    relevance = FakeResult(action="allow", relevance=FakeRelevance(score=nan))
+    assert decide(relevance, PolicyThresholds(min_relevance_score=0.7)) is RailDecision.ANNOTATE

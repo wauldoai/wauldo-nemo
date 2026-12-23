@@ -16,9 +16,11 @@ copy-paste any Wauldo core logic. All verdict parsing lives in the SDK.
   **No `nemoguardrails` import here.** Honesty rule: thresholds may only
   *escalate* severity, never downgrade the server's verdict (never turn a
   `block` into a pass).
-- `actions.py` — the NeMo glue. Calls `wauldo.HttpClient.fact_check()` then
-  `policy.decide()`. Imports the SDK; the `register()` helper wires it onto an
-  `LLMRails` instance.
+- `actions.py` — the NeMo glue. Calls the SDK's async client then
+  `policy.decide()`; `register()` wires the actions onto a rails instance.
+- `_clients.py` — builds the SDK client, one per event loop.
+- `examples/` — shipped to users and run by `tests/test_runtime.py`. In an output
+  rail, `bot ...` replaces the answer; append to `$bot_message` to annotate.
 
 ## Template intent (rule of three)
 
@@ -30,7 +32,8 @@ abstract, until then.
 ## Test
 
 ```bash
-pip install -e '.[dev]' && pytest    # policy tests, no guardrails runtime
+pip install -e '.[dev]' && pytest         # without the guardrails runtime
+pip install -e '.[dev,nemo]' && pytest    # plus the examples in the real runtime
 ```
 
 ## Do not

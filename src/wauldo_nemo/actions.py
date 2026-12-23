@@ -15,14 +15,17 @@ evidence, and degrade deliberately (missing context / Wauldo outage) via
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import os
 import time
 import uuid
 from typing import Any, Optional
 
+from pydantic import ValidationError as ResponseValidationError
 from wauldo.async_client import AsyncHttpClient
+from wauldo.exceptions import ValidationError as RequestValidationError
 
+from ._clients import WauldoClients, client_from_env, close_client
 from ._otel import span
 from .config import RailConfig
 from .policy import PolicyThresholds, RailDecision, decide
@@ -40,14 +43,65 @@ _DECISION_TO_STR = {
 }
 
 
-def _client_from_env(config: RailConfig) -> AsyncHttpClient:
-    return AsyncHttpClient(
-        base_url=os.environ.get("WAULDO_BASE_URL", "https://api.wauldo.com"),
-        api_key=os.environ.get("WAULDO_API_KEY"),
-        timeout=int(config.timeout),
-        max_retries=config.max_retries,
-        retry_backoff=config.retry_backoff,
+_NOTE_WEAK = "(Note: parts of this answer are only weakly supported by the sources.)"
+_NOTE_NO_CONTEXT = "(Note: this answer could not be checked against any source.)"
+_NOTE_ERROR = "(Note: this answer could not be verified.)"
+_NOTE_OFF_TOPIC = "(Note: this answer may not address your question.)"
+_NOTE_UNDER_CITED = "(Note: parts of this answer are not backed by a cited source.)"
+
+
+def _resolve_config(
+    config: Optional[RailConfig], thresholds: Optional[PolicyThresholds]
+) -> RailConfig:
+    if config is not None and thresholds is not None:
+        raise ValueError("pass either config or thresholds, not both: use RailConfig(thresholds=…)")
+    return config or RailConfig(thresholds=thresholds or PolicyThresholds())
+
+
+def _deadline(config: RailConfig) -> float:
+    """Upper bound on the whole call. The SDK honours ``Retry-After``, so
+    without it one 429 could hold a response for up to 30 s."""
+    backoffs = config.retry_backoff * (2 ** (config.max_retries - 1) - 1)
+    return float(config.timeout * config.max_retries + backoffs)
+
+
+def _on_failure(
+    exc: Exception, config: RailConfig, kind: str, request_id: str
+) -> tuple[RailDecision, str]:
+    """Pick the decision for a check that produced no verdict, and log it.
+
+    An outage is not the caller's fault and follows ``on_error``. A request the
+    API *rejects* (bad key, exhausted plan, oversized text…) will keep being
+    rejected, and its content may be attacker-controlled, so it follows the
+    stricter ``on_rejected``. Only the type and status are logged: exception
+    messages can quote the response body, hence user content.
+    """
+    status = getattr(exc, "code", None)
+    if not isinstance(status, int) or not 400 <= status <= 599:
+        status = None
+    cause = f"http_{status}" if status else type(exc).__name__
+    if isinstance(exc, ResponseValidationError):
+        # An answer came back but is unreadable: it may have been a block.
+        decision, cause = max(config.on_error, RailDecision.ANNOTATE), "invalid_response"
+    elif isinstance(exc, RequestValidationError) or (
+        status is not None and status < 500 and status not in (408, 429)
+    ):
+        decision = config.on_rejected
+        logger.error(
+            "%s rejected (%s) [request_id=%s]: check the API key, plan and input size; "
+            "applying on_rejected=%s",
+            kind,
+            cause,
+            request_id,
+            decision.name,
+        )
+        return decision, f"rejected:{cause}"
+    else:
+        decision = config.on_error
+    logger.warning(
+        "%s failed (%s) [request_id=%s]: applying %s", kind, cause, request_id, decision.name
     )
+    return decision, f"error:{cause}"
 
 
 def _claims_digest(claims: Any) -> list[dict[str, Any]]:
@@ -80,44 +134,52 @@ def _degraded(decision: RailDecision, note: str) -> dict[str, Any]:
         "total_claims": 0,
         "claims": [],
         "relevance": None,
+        "relevance_warning": None,
+        "mode": None,
+        "mode_warning": None,
         "note": note,
     }
 
 
-def _chunks_to_str(rc: Any) -> Optional[str]:
-    """Coerce NeMo's `$relevant_chunks` (str, or list of str / {content}) to
-    a single context string."""
-    if isinstance(rc, str):
-        return rc
-    if isinstance(rc, list):
-        parts = [c.get("content", "") if isinstance(c, dict) else str(c) for c in rc]
-        joined = "\n\n".join(p for p in parts if p)
-        return joined or None
+def _chunks_to_str(chunks: Any) -> Optional[str]:
+    """Coerce retrieved chunks to one string: text, a ``{"content" | "body" |
+    "text": …}`` dict, an object with ``page_content`` (LangChain) / ``text``
+    (LlamaIndex), or a sequence of those. Anything else is ignored rather than
+    sent as a meaningless ``repr``."""
+    if isinstance(chunks, str):
+        # NeMo passes an unset variable as its literal name.
+        return None if chunks.startswith("$") and chunks[1:].isidentifier() else chunks
+    if isinstance(chunks, (list, tuple)):
+        return "\n\n".join(filter(None, map(_chunks_to_str, chunks))) or None
+    for key in ("content", "body", "page_content", "text"):
+        value = chunks.get(key) if isinstance(chunks, dict) else getattr(chunks, key, None)
+        if isinstance(value, str):
+            return value
     return None
 
 
-def _resolve_context(source_context: Optional[str], context: Any) -> Optional[str]:
+def _resolve_context(source_context: Any, context: Any) -> Optional[str]:
     """Explicit `source_context` wins; otherwise auto-read `relevant_chunks`
     from NeMo's injected context dict (zero-config for RAG bots)."""
-    if source_context:
-        return source_context
-    if isinstance(context, str):
-        return context
+    explicit = _chunks_to_str(source_context)
+    if explicit and explicit.strip():
+        return explicit
     if isinstance(context, dict):
-        return _chunks_to_str(context.get("relevant_chunks"))
-    return None
+        context = context.get("relevant_chunks")
+    return _chunks_to_str(context)
 
 
-def _resolve_query(query: Optional[str], context: Any) -> Optional[str]:
+def _resolve_query(query: Any, context: Any) -> Optional[str]:
     """Explicit `query` wins; otherwise auto-read the user's question from
-    NeMo's injected context dict (`last_user_message`, maintained by the
-    colang runtime) — zero-config relevance for chat bots."""
-    if query and query.strip():
-        return query
+    NeMo's injected context dict (`last_user_message` in Colang 1.0 flows,
+    `user_message` when streaming) — zero-config relevance for chat bots."""
+    candidates = [query]
     if isinstance(context, dict):
-        last = context.get("last_user_message")
-        if isinstance(last, str) and last.strip():
-            return last
+        candidates += [context.get("last_user_message"), context.get("user_message")]
+    for candidate in candidates:
+        text = _chunks_to_str(candidate) if isinstance(candidate, str) else None
+        if text and text.strip():
+            return text
     return None
 
 
@@ -136,9 +198,19 @@ def _relevance_digest(relevance: Any) -> Optional[dict[str, Any]]:
 def _log_decision(kind: str, payload: dict[str, Any]) -> None:
     """Emit one structured log per decision. ``extra={"wauldo": {...}}`` keeps
     it formatter-agnostic — plain logging, structlog, or a JSON formatter the
-    caller already runs all pick it up. The verbose lists are dropped."""
-    skip = {"claims", "uncited_sentences"}
-    logger.info(kind, extra={"wauldo": {k: v for k, v in payload.items() if k not in skip}})
+    caller already runs all pick it up. Fields quoting the conversation or the
+    sources are dropped: logs must not become a copy of user content."""
+    skip = {
+        "claims",
+        "uncited_sentences",
+        "refuse_message",
+        "annotation",
+        "relevance",
+        "mode_warning",
+    }
+    record = {k: v for k, v in payload.items() if k not in skip}
+    record["relevance_score"] = (payload.get("relevance") or {}).get("score")
+    logger.info(kind, extra={"wauldo": record})
 
 
 def _finalize(
@@ -147,16 +219,22 @@ def _finalize(
     request_id: str,
     latency_ms: Optional[float],
     kind: str,
+    annotation: str,
 ) -> dict[str, Any]:
-    """Attach correlation fields, apply shadow mode, and log — the single exit
-    path for every rail return. Shadow never blocks the user (decision forced to
+    """Attach correlation fields and the user-facing ``annotation`` (set only
+    when the decision is ``annotate``), apply shadow mode, and log — the single
+    exit path for every rail return. Shadow never blocks the user (decision forced to
     ``allow``) but the real verdict stays in the payload + the log."""
     payload["request_id"] = request_id
     payload["latency_ms"] = latency_ms
+    # What the rail decided, which shadow mode would otherwise hide.
+    payload["original_decision"] = payload["decision"]
     shadowed = config.shadow and payload["decision"] != ALLOW
     if shadowed:
         payload["decision"] = ALLOW
+        payload.pop("refuse_message", None)
     payload["shadowed"] = shadowed
+    payload["annotation"] = annotation if payload["decision"] == ANNOTATE else None
     _log_decision(kind, payload)
     return payload
 
@@ -171,14 +249,14 @@ def _refuse_message(template: str, claims: list[dict[str, Any]], verdict: str) -
             evidence=failed.get("evidence") or "",
             verdict=verdict,
         )
-    except (KeyError, IndexError, ValueError) as exc:
-        logger.warning("invalid refuse_template (%s) — skipping refuse_message", exc)
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError) as exc:
+        logger.warning("invalid refuse_template (%r): skipping refuse_message", exc)
         return None
 
 
 async def wauldo_fact_check_action(
     bot_message: str,
-    source_context: Optional[str] = None,
+    source_context: Any = None,
     query: Optional[str] = None,
     *,
     context: Any = None,
@@ -202,62 +280,64 @@ async def wauldo_fact_check_action(
 
     Returns a dict consumable from Colang with a ``decision`` of
     ``allow`` / ``annotate`` / ``refuse``, plus the per-claim ``claims``
-    (each with ``evidence`` / ``reason``) and ``relevance``
-    (``score`` / ``verdict`` / ``rationale``, or ``None``).
+    (each with ``evidence`` / ``reason``), ``relevance``
+    (``score`` / ``verdict`` / ``rationale``, or ``None``) and ``annotation``,
+    the sentence to append to the answer when the decision is ``annotate``.
     """
-    config = config or RailConfig(thresholds=thresholds or PolicyThresholds())
+    config = _resolve_config(config, thresholds)
     request_id = uuid.uuid4().hex[:12]
     kind = "wauldo_fact_check"
+
+    if not bot_message or not bot_message.strip():
+        return _finalize(
+            _degraded(RailDecision.PASS, "empty_message"), config, request_id, None, kind, ""
+        )
 
     resolved = _resolve_context(source_context, context)
     # No ground-truth context → nothing to verify against.
     if not resolved or not resolved.strip():
         return _finalize(
-            _degraded(config.on_missing_context, "no_context"), config, request_id, None, kind
+            _degraded(config.on_missing_context, "no_context"),
+            config,
+            request_id,
+            None,
+            kind,
+            _NOTE_NO_CONTEXT,
         )
 
     resolved_query = _resolve_query(query, context) if config.relevance_mode else None
 
     own_client = client is None
-    client = client or _client_from_env(config)
+    client = client or client_from_env(config)
     t0 = time.perf_counter()
     with span("wauldo.fact_check") as sp:
         sp.set_attribute("wauldo.request_id", request_id)
         try:
-            if resolved_query:
-                result = await client.fact_check(
-                    bot_message,
-                    resolved,
-                    mode=config.mode,
-                    query=resolved_query,
-                    relevance_mode=config.relevance_mode,
-                )
-            else:
-                result = await client.fact_check(bot_message, resolved, mode=config.mode)
-        except Exception as exc:  # noqa: BLE001 — network / 5xx / timeout
+            relevance_args = (
+                {"query": resolved_query, "relevance_mode": config.relevance_mode}
+                if resolved_query
+                else {}
+            )
+            result = await asyncio.wait_for(
+                client.fact_check(bot_message, resolved, mode=config.mode, **relevance_args),
+                _deadline(config),
+            )
+        except Exception as exc:  # noqa: BLE001 — network / HTTP status / timeout / bad body
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-            logger.warning(
-                "wauldo fact-check failed (%s) [request_id=%s] — applying on_error=%s",
-                exc,
-                request_id,
-                config.on_error.name,
-            )
-            return _finalize(
-                _degraded(config.on_error, f"error:{type(exc).__name__}"),
-                config,
-                request_id,
-                latency_ms,
-                kind,
-            )
+            failure, note = _on_failure(exc, config, kind, request_id)
+            payload = _degraded(failure, note)
+            sp.set_attribute("wauldo.decision", payload["decision"])
+            sp.set_attribute("wauldo.note", note)
+            return _finalize(payload, config, request_id, latency_ms, kind, _NOTE_ERROR)
         finally:
             if own_client:
-                await _close(client)
+                await close_client(client)
 
         latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         decision = decide(result, config.thresholds)
         claims = _claims_digest(result.claims)
-        relevance = _relevance_digest(getattr(result, "relevance", None))
-        payload: dict[str, Any] = {
+        relevance = _relevance_digest(result.relevance)
+        payload = {
             "decision": _DECISION_TO_STR[decision],
             "verdict": result.verdict,
             "action": result.action,
@@ -267,7 +347,11 @@ async def wauldo_fact_check_action(
             "total_claims": result.total_claims,
             "claims": claims,
             "relevance": relevance,
-            "relevance_warning": getattr(result, "relevance_warning", None),
+            "relevance_warning": result.relevance_warning,
+            "mode": result.mode,
+            # `mode` is what the server ran, not necessarily what was asked;
+            # `mode_warning` states its limits.
+            "mode_warning": result.mode_warning,
             "note": None,
         }
         if config.thresholds.min_relevance_score > 0.0 and relevance is None:
@@ -292,7 +376,26 @@ async def wauldo_fact_check_action(
             sp.set_attribute("wauldo.relevance_score", relevance["score"])
             sp.set_attribute("wauldo.relevance_verdict", relevance["verdict"])
 
-    return _finalize(payload, config, request_id, latency_ms, kind)
+    # Factually fine on its own → only the relevance gate can have flagged it.
+    off_topic = (
+        relevance is not None
+        and result.action == ALLOW
+        and result.confidence >= config.thresholds.min_confidence
+    )
+    annotation = _NOTE_OFF_TOPIC if off_topic else _NOTE_WEAK
+    return _finalize(payload, config, request_id, latency_ms, kind, annotation)
+
+
+def _citation_payload(decision: RailDecision, note: str) -> dict[str, Any]:
+    """Citation payload for the cases where nothing could be checked."""
+    return {
+        "decision": _DECISION_TO_STR[decision],
+        "citation_ratio": 0.0,
+        "has_sufficient_citations": False,
+        "phantom_count": 0,
+        "uncited_sentences": [],
+        "note": note,
+    }
 
 
 async def wauldo_verify_citations_action(
@@ -305,50 +408,49 @@ async def wauldo_verify_citations_action(
     """Check ``bot_message`` is sufficiently cited (POST /v1/verify).
 
     ``decision`` is ``allow`` when citations meet ``min_citation_ratio``,
-    otherwise ``config.on_insufficient_citations``.
+    otherwise ``config.on_insufficient_citations``. A citation of a source
+    that does not exist (``phantom_count``) is never sufficient.
     """
     config = config or RailConfig()
     request_id = uuid.uuid4().hex[:12]
     kind = "wauldo_verify_citations"
+    if not bot_message or not bot_message.strip():
+        return _finalize(
+            _citation_payload(RailDecision.PASS, "empty_message"),
+            config,
+            request_id,
+            None,
+            kind,
+            "",
+        )
     own_client = client is None
-    client = client or _client_from_env(config)
+    client = client or client_from_env(config)
     t0 = time.perf_counter()
     with span("wauldo.verify_citations") as sp:
         sp.set_attribute("wauldo.request_id", request_id)
         try:
-            result = await client.verify_citation(
-                bot_message, sources=sources, threshold=config.min_citation_ratio
+            result = await asyncio.wait_for(
+                client.verify_citation(
+                    bot_message, sources=sources, threshold=config.min_citation_ratio
+                ),
+                _deadline(config),
             )
         except Exception as exc:  # noqa: BLE001
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-            logger.warning(
-                "wauldo citation check failed (%s) [request_id=%s] — applying on_error=%s",
-                exc,
-                request_id,
-                config.on_error.name,
-            )
+            failure, note = _on_failure(exc, config, kind, request_id)
+            sp.set_attribute("wauldo.decision", _DECISION_TO_STR[failure])
+            sp.set_attribute("wauldo.note", note)
             return _finalize(
-                {
-                    "decision": _DECISION_TO_STR[config.on_error],
-                    "citation_ratio": 0.0,
-                    "has_sufficient_citations": False,
-                    "phantom_count": 0,
-                    "uncited_sentences": [],
-                    "note": f"error:{type(exc).__name__}",
-                },
-                config,
-                request_id,
-                latency_ms,
-                kind,
+                _citation_payload(failure, note), config, request_id, latency_ms, kind, _NOTE_ERROR
             )
         finally:
             if own_client:
-                await _close(client)
+                await close_client(client)
 
         latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         decision = (
             RailDecision.PASS
-            if result.has_sufficient_citations
+            if result.has_sufficient_citations and not result.phantom_count
             else config.on_insufficient_citations
         )
         payload = {
@@ -362,7 +464,7 @@ async def wauldo_verify_citations_action(
         sp.set_attribute("wauldo.decision", payload["decision"])
         sp.set_attribute("wauldo.citation_ratio", result.citation_ratio)
 
-    return _finalize(payload, config, request_id, latency_ms, kind)
+    return _finalize(payload, config, request_id, latency_ms, kind, _NOTE_UNDER_CITED)
 
 
 def _action_result(payload: dict[str, Any]) -> Any:
@@ -391,16 +493,37 @@ def _action_result(payload: dict[str, Any]) -> Any:
     )
 
 
-async def _close(client: AsyncHttpClient) -> None:
-    close = getattr(client, "close", None) or getattr(client, "aclose", None)
-    if close is None:
-        return
+def _to_nemo(payload: dict[str, Any], injected: dict[str, Any]) -> Any:
+    """Return what the calling NeMo path expects.
+
+    When streaming, NeMo runs the action itself instead of the Colang flow
+    (recognisable by the ``model_name`` it injects) and only accepts a
+    ``RailOutcome``."""
+    if "model_name" not in injected:
+        return _action_result(payload)
+    from nemoguardrails.actions.rail_outcome import RailOutcome
+
+    make = RailOutcome.block if payload["decision"] == REFUSE else RailOutcome.allow
+    return make(reason=payload.get("verdict"), metadata=payload)
+
+
+def _registered_kb(rails: Any) -> Any:
+    """The knowledge base NeMo injects in flows but not when streaming.
+    ``Guardrails`` wraps the ``LLMRails`` that holds it."""
+    runtime = getattr(getattr(rails, "rails_engine", rails), "runtime", None)
+    return getattr(runtime, "registered_action_params", {}).get("kb")
+
+
+async def _search_kb(kb: Any, question: Optional[str]) -> Any:
+    """Fetch the knowledge-base chunks NeMo put in the prompt. Without dialog
+    flows it never publishes them as ``$relevant_chunks``, so repeat its search."""
+    if kb is None or not question:
+        return None
     try:
-        res = close()
-        if hasattr(res, "__await__"):
-            await res
-    except Exception:  # noqa: BLE001 — best-effort cleanup
-        pass
+        return await kb.search_relevant_chunks(question)
+    except Exception as exc:  # noqa: BLE001 — falls back to on_missing_context
+        logger.warning("knowledge base lookup failed (%s)", type(exc).__name__)
+        return None
 
 
 def register(
@@ -411,39 +534,54 @@ def register(
     fact_check: bool = True,
     verify_citations: bool = False,
 ) -> None:
-    """Register the Wauldo rails on an `LLMRails` instance.
+    """Register the Wauldo rails on an ``LLMRails`` / ``Guardrails`` instance.
 
-    A single async client is built here and reused across calls. Pass a
-    `RailConfig` for full control, or just `thresholds` for the common case.
-    Enable the citation rail with `verify_citations=True`.
+    Pass a `RailConfig` for full control, or just `thresholds` for the common
+    case. This only makes the actions available: your Colang config must also
+    declare the flows that call them (see ``examples/config``).
+
+    Raises ``ValueError`` if ``WAULDO_API_KEY`` is missing.
     """
-    config = config or RailConfig(thresholds=thresholds or PolicyThresholds())
-    client = _client_from_env(config)
+    config = _resolve_config(config, thresholds)
+    clients = WauldoClients(config)
 
     if fact_check:
-        # `context` is auto-injected by NeMo (the conversation context dict);
-        # `source_context` lets a flow pass the ground-truth explicitly.
+        # `context` and `kb` are injected by NeMo; `source_context` lets a flow
+        # pass the ground-truth explicitly. `**injected` absorbs the extra
+        # arguments NeMo adds when streaming.
         async def _fact_check(
             bot_message: str = "",
-            source_context: Optional[str] = None,
+            source_context: Any = None,
             query: Optional[str] = None,
             context: Any = None,
+            kb: Any = None,
+            **injected: Any,
         ) -> Any:
+            if not (_resolve_context(source_context, context) or "").strip():
+                kb = kb or _registered_kb(rails)
+                source_context = await _search_kb(kb, _resolve_query(query, context))
             payload = await wauldo_fact_check_action(
-                bot_message, source_context, query, context=context, client=client, config=config
+                bot_message,
+                source_context,
+                query,
+                context=context,
+                client=clients.get(),
+                config=config,
             )
-            return _action_result(payload)
+            return _to_nemo(payload, injected)
 
         rails.register_action(_fact_check, name="wauldo_fact_check")
 
     if verify_citations:
 
         async def _verify_citations(
-            bot_message: str = "", sources: Optional[list[dict[str, Any]]] = None
+            bot_message: str = "",
+            sources: Optional[list[dict[str, Any]]] = None,
+            **injected: Any,
         ) -> Any:
             payload = await wauldo_verify_citations_action(
-                bot_message, sources, client=client, config=config
+                bot_message, sources, client=clients.get(), config=config
             )
-            return _action_result(payload)
+            return _to_nemo(payload, injected)
 
         rails.register_action(_verify_citations, name="wauldo_verify_citations")

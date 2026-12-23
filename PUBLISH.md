@@ -1,56 +1,29 @@
-# Publishing wauldo-nemo to PyPI
+# Releasing
 
-> **Blocker:** wauldo-nemo depends on `wauldo>=0.19`. That SDK version must be
-> live on PyPI **before** wauldo-nemo is published, otherwise `pip install
-> wauldo-nemo` fails to resolve its dependency. Check first:
->
-> ```bash
-> pip index versions wauldo   # must list >= 0.19.0
-> ```
+Releases are built and published by `.github/workflows/publish.yml` through PyPI
+Trusted Publishing. Do not upload by hand: a manual upload has no provenance
+attestation.
 
-## 1. Pre-flight
+1. Set the same version in `pyproject.toml` and `src/wauldo_nemo/__init__.py`
+   (a test compares them) and date its `CHANGELOG.md` section.
+2. Merge to `main` and wait for CI.
+3. With a key, run `python examples/run_example.py` and
+   `python benchmarks/verdicts.py` against the live API.
+4. Tag the merge commit:
 
-```bash
-cd wauldo-nemo
-pip install -e '.[dev]'
-pytest                      # policy tests must pass
-```
+   ```bash
+   git tag -a vX.Y.Z -m "wauldo-nemo X.Y.Z"
+   git push origin vX.Y.Z
+   ```
 
-Bump `version` in `pyproject.toml` **and** `__version__` in
-`src/wauldo_nemo/__init__.py` (keep them in lockstep), and add a CHANGELOG
-entry.
+The workflow checks that the tag matches the version, publishes to PyPI, then
+creates the GitHub Release.
 
-## 2. Build
+## One-time repository setup
 
-```bash
-python -m pip install --upgrade build twine
-python -m build             # writes dist/*.whl + dist/*.tar.gz
-twine check dist/*          # metadata sanity
-```
-
-## 3. Publish
-
-```bash
-# TestPyPI first (recommended)
-twine upload --repository testpypi dist/*
-pip install --index-url https://test.pypi.org/simple/ \
-    --extra-index-url https://pypi.org/simple/ wauldo-nemo
-
-# Then the real index
-twine upload dist/*
-```
-
-## 4. Tag
-
-```bash
-git tag -a v0.1.0 -m "wauldo-nemo 0.1.0"
-git push origin v0.1.0
-```
-
-## Notes
-
-- The `hatchling<1.27` pin mirrors the `wauldo` SDK (avoids a metadata
-  regression in newer hatchling).
-- `nemoguardrails` is an **optional** extra (`pip install 'wauldo-nemo[nemo]'`),
-  not a hard dependency — importing the policy core and running the unit tests
-  must not require the (heavy) guardrails runtime.
+- Settings > Environments > `pypi`: add yourself as required reviewer, so that a
+  pushed tag cannot publish on its own. On PyPI, set the trusted publisher's
+  environment to `pypi`.
+- Settings > Rules: protect `main` and tags matching `v*`.
+- Settings > Advanced Security: enable secret scanning, push protection and
+  private vulnerability reporting.

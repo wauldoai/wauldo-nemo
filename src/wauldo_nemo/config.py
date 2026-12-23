@@ -8,18 +8,23 @@ answer explicitly:
 - **What if there's no ground-truth context?** You can't fact-check against
   nothing. Default: annotate ("unverified"), never crash.
 - **What if Wauldo is unreachable?** A guardrail must fail *deliberately*.
-  Default: fail-open (let the answer through, flagged) so a verification
-  outage doesn't take the whole bot down. Set `on_error=RailDecision.REFUSE`
-  for fail-closed.
+  Default: fail-open, so a verification outage doesn't take the whole bot
+  down. The unverified answer is delivered as is; only the payload `note` and a
+  log line tell. Use `ANNOTATE` to warn the user, `REFUSE` to fail closed.
+- **What if Wauldo rejects the request?** (bad key, exhausted plan, oversized
+  text.) Retrying won't help and the cause may be hostile input. Default: refuse.
 - **Timeout** on the verification round-trip.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .policy import PolicyThresholds, RailDecision
+from .policy import PolicyThresholds, RailDecision, check_decision, check_ratio
+
+_MODES = ("lexical", "hybrid", "semantic")
 
 
 @dataclass(frozen=True)
@@ -42,6 +47,11 @@ class RailConfig:
     #: Wauldo unreachable / errored. Default fail-open (PASS) so a
     #: verification outage doesn't break the bot; REFUSE = fail-closed.
     on_error: RailDecision = RailDecision.PASS
+
+    #: Wauldo answered with a client error (HTTP 4xx other than 408/429, or a
+    #: request the SDK refuses to send). Permanent until someone acts, and
+    #: possibly triggered on purpose, so it is stricter than ``on_error``.
+    on_rejected: RailDecision = RailDecision.REFUSE
 
     #: Hard timeout (seconds) on a SINGLE verification attempt.
     timeout: float = 8.0
@@ -77,3 +87,22 @@ class RailConfig:
     #: ``{first_failed_claim}`` / ``{evidence}`` / ``{verdict}``. Default None →
     #: behaviour unchanged.
     refuse_template: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.thresholds, PolicyThresholds):
+            raise ValueError(f"thresholds must be a PolicyThresholds, got {self.thresholds!r}")
+        if self.mode not in _MODES:
+            raise ValueError(f"mode must be one of {_MODES}, got {self.mode!r}")
+        for name in ("on_missing_context", "on_error", "on_rejected", "on_insufficient_citations"):
+            check_decision(name, getattr(self, name))
+        check_ratio("min_citation_ratio", self.min_citation_ratio)
+        if not _is_finite(self.timeout) or self.timeout <= 0:
+            raise ValueError(f"timeout must be a positive number of seconds, got {self.timeout!r}")
+        if not isinstance(self.max_retries, int) or self.max_retries < 1:
+            raise ValueError(f"max_retries counts attempts, minimum 1, got {self.max_retries!r}")
+        if not _is_finite(self.retry_backoff) or self.retry_backoff < 0:
+            raise ValueError(f"retry_backoff must be >= 0, got {self.retry_backoff!r}")
+
+
+def _is_finite(value: object) -> bool:
+    return isinstance(value, (int, float)) and math.isfinite(value)

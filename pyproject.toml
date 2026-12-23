@@ -4,16 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wauldo-nemo"
-version = "0.4.0"
-description = "Wauldo verification as NeMo Guardrails rails (fact-check + citations)"
+version = "0.5.0"
+description = "Claim-level fact-checking of LLM answers for NVIDIA NeMo Guardrails, powered by Wauldo"
 readme = "README.md"
 license = { text = "MIT" }
 license-files = ["LICENSE"]
 authors = [
     { name = "Wauldo Team", email = "contact@wauldo.com" },
 ]
-requires-python = ">=3.9"
-keywords = ["nemo-guardrails", "wauldo", "fact-check", "hallucination", "guardrails", "llm", "rag", "ai"]
+requires-python = ">=3.10"
+keywords = ["nemo-guardrails", "nemo", "nvidia", "wauldo", "fact-check", "hallucination", "hallucination-detection", "output-rails", "guardrails", "llm", "rag", "ai"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -21,35 +21,42 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Operating System :: OS Independent",
     "Typing :: Typed",
 ]
 dependencies = [
-    # 0.20.0 adds query/relevance_mode on fact_check + RelevanceResult.
-    "wauldo>=0.20.0",
+    # The version the test suite runs against. Older ones have no cap on
+    # Retry-After and send nothing when max_retries is 0.
+    "wauldo>=0.25.1",
     # The rails use the async SDK client (so they never block NeMo's loop),
     # which needs aiohttp. The SDK does NOT pull it (no `async` extra exists),
     # so we depend on it directly — otherwise a fresh install ImportErrors on
     # the first real call.
     "aiohttp>=3.9",
+    "pydantic>=2",
 ]
 
 [project.optional-dependencies]
 # The guardrails runtime is only needed to RUN a rail, not to import the
 # policy core or unit-test it. Kept optional so CI can test without the
 # (heavy) framework install.
-nemo = ["nemoguardrails>=0.11"]
+#
+# Floor: first version where every documented path works, streaming included.
+# Cap: 0.27 is the earliest release allowed to remove LLMRails, which runs
+# Colang flows. Raise it once the runtime tests pass there.
+nemo = ["nemoguardrails>=0.24.1,<0.27"]
 # OpenTelemetry tracing of the verify call. Optional: the rails import it
 # behind a guard and no-op when it's absent (zero overhead when unused).
 otel = ["opentelemetry-api>=1.20"]
 dev = ["pytest>=7", "mypy>=1.8"]
 
 [project.urls]
-Homepage = "https://wauldo.com"
+Homepage = "https://wauldo.com/integrations/nemo"
+Documentation = "https://github.com/wauldoai/wauldo-nemo#readme"
 Repository = "https://github.com/wauldoai/wauldo-nemo"
 "Bug Tracker" = "https://github.com/wauldoai/wauldo-nemo/issues"
 Changelog = "https://github.com/wauldoai/wauldo-nemo/blob/main/CHANGELOG.md"
@@ -62,18 +69,19 @@ include = [
     "src/wauldo_nemo",
     "examples",
     "tests",
+    "benchmarks",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
 ]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "tests"]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 # Defaults (E, F) + import sorting. Lean on purpose — a thin adapter doesn't
@@ -81,12 +89,12 @@ target-version = "py39"
 extend-select = ["I"]
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 strict = true
 files = ["src/wauldo_nemo"]
 
 # NeMo Guardrails, the Wauldo SDK and opentelemetry ship no type stubs — don't
 # fail strict mode on their missing types (our own logic is still strict-checked).
 [[tool.mypy.overrides]]
-module = ["nemoguardrails.*", "wauldo.*", "opentelemetry.*"]
+module = ["pydantic.*", "nemoguardrails.*", "wauldo.*", "opentelemetry.*"]
 ignore_missing_imports = true

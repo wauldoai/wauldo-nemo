@@ -1,0 +1,7 @@
+colang_version: "2.x"
+
+# Keep a standard provider as the main model. Wauldo verifies, it does not generate.
+models:
+  - type: main
+    engine: openai
+    model: gpt-4o-mini

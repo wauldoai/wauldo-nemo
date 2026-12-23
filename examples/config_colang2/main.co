@@ -1,0 +1,38 @@
+# The Wauldo output rail for Colang 2.x. The action is registered in config.py.
+#
+# Use generate_async(), not stream_async(): with Colang 2.x, NeMo streams the text
+# without waiting for output rails.
+
+import core
+import guardrails
+
+flow main
+  activate answer with the llm
+
+flow answer with the llm
+  global $user_message
+  user said something
+  $answer = await PassthroughLLMAction(user_message=$user_message)
+  bot say $answer
+
+# NeMo runs this flow before anything the bot says.
+flow output rails $output_text
+  wauldo verify output $output_text
+
+flow wauldo verify output $output_text
+  global $bot_message
+  global $user_message
+  global $relevant_chunks
+
+  $result = await WauldoFactCheckAction(bot_message=$output_text, source_context=$relevant_chunks, query=$user_message)
+
+  if $result.decision == "refuse"
+    if $result.refuse_message
+      bot say $result.refuse_message
+    else
+      bot say "I can't confirm that from the provided sources, so I'd rather not answer."
+    abort
+
+  if $result.decision == "annotate"
+    $annotation = $result.annotation
+    $bot_message = "{$output_text}\n\n{$annotation}"
