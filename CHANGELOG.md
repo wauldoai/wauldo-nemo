@@ -31,6 +31,9 @@ Makes the rail dependable in the real NeMo Guardrails runtime. **Update your
 ### Added
 - `RailConfig.on_rejected`, and `rejected:http_<status>` / `error:http_<status>`
   notes.
+- `RailConfig.on_no_claims`, a `no_claims` note, and its own annotation when an
+  answer states nothing to check (a greeting, "I don't know").
+- `examples/quickstart.ipynb`, a notebook that needs no generation LLM.
 - `annotation`, `original_decision`, `mode` and `mode_warning` in the payload.
 - `examples/config/config.py`, which makes `nemoguardrails chat` and `server` work,
   and a Colang 2.x example.

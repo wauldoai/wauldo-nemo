@@ -44,6 +44,12 @@ class RailConfig:
     #: No context to verify against → can't fact-check. Default: annotate.
     on_missing_context: RailDecision = RailDecision.ANNOTATE
 
+    #: The answer states nothing that can be checked: a greeting, an "I don't
+    #: know", but also a very short answer ("€99.") or code. Default: annotate,
+    #: like the server's own ``review``. PASS drops the note from small talk and
+    #: lets those short answers through unflagged.
+    on_no_claims: RailDecision = RailDecision.ANNOTATE
+
     #: Wauldo unreachable / errored. Default fail-open (PASS) so a
     #: verification outage doesn't break the bot; REFUSE = fail-closed.
     on_error: RailDecision = RailDecision.PASS
@@ -93,7 +99,13 @@ class RailConfig:
             raise ValueError(f"thresholds must be a PolicyThresholds, got {self.thresholds!r}")
         if self.mode not in _MODES:
             raise ValueError(f"mode must be one of {_MODES}, got {self.mode!r}")
-        for name in ("on_missing_context", "on_error", "on_rejected", "on_insufficient_citations"):
+        for name in (
+            "on_missing_context",
+            "on_no_claims",
+            "on_error",
+            "on_rejected",
+            "on_insufficient_citations",
+        ):
             check_decision(name, getattr(self, name))
         check_ratio("min_citation_ratio", self.min_citation_ratio)
         if not _is_finite(self.timeout) or self.timeout <= 0:

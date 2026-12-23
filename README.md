@@ -22,6 +22,9 @@ endorsed by NVIDIA. NVIDIA and NeMo are trademarks of NVIDIA Corporation.*
 
 ## Try it in two minutes
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/wauldoai/wauldo-nemo/blob/main/examples/quickstart.ipynb)
+Runs in the browser, or follow along here.
+
 You need Python 3.10 to 3.13 and a Wauldo API key
 ([create one](https://wauldo.com/studio/keys), [plans and limits](https://wauldo.com/pricing)).
 No other LLM key is needed for this step.
@@ -168,9 +171,12 @@ To compare modes on your account, run
 [`benchmarks/verdicts.py`](https://github.com/wauldoai/wauldo-nemo/blob/main/benchmarks/verdicts.py),
 ideally with your own answers in `verdicts.jsonl`.
 
-Greetings and "I don't know" replies contain nothing your sources support, so
-the rail can refuse them when the LLM writes them. Handle them with NeMo dialog
-flows and `define bot` messages: NeMo does not run output rails on those.
+Greetings and "I don't know" replies state nothing your sources can support. When
+the API finds no claim in an answer, the rail adds a note saying so;
+`on_no_claims=RailDecision.PASS` removes it, but also for very short answers such as
+"€99.". The API can still refuse some of these replies when the LLM writes them. To
+be sure, handle them with NeMo dialog flows and `define bot` messages: NeMo does not
+run output rails on those.
 
 ### Roll out in shadow mode
 
@@ -216,6 +222,7 @@ without waiting for the rail. Use `generate_async` there.
 | `mode` | `"lexical"` | `lexical`, `hybrid` or `semantic`. |
 | `thresholds` | `PolicyThresholds()` | See below. |
 | `on_missing_context` | `ANNOTATE` | No source to check against. |
+| `on_no_claims` | `ANNOTATE` | The API found nothing to check in the answer. |
 | `on_error` | `PASS` | Outage, timeout, HTTP 5xx, 408 or 429. |
 | `on_rejected` | `REFUSE` | Any other HTTP 4xx. |
 | `timeout` | `8.0` | Seconds allowed for one attempt. |

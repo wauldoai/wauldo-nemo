@@ -1,5 +1,9 @@
 """The README's own files and code must keep working."""
 
+import ast
+import asyncio
+import inspect
+import json
 import re
 import runpy
 from pathlib import Path
@@ -51,3 +55,27 @@ def test_bot_from_the_readme(services, tmp_path, monkeypatch, capsys, answer, ex
     monkeypatch.chdir(tmp_path)
     runpy.run_path(str(script))
     assert capsys.readouterr().out.startswith(expected)
+
+
+def test_notebook(services, capsys):
+    pytest.importorskip("nemoguardrails")
+    notebook = json.loads((ROOT / "examples" / "quickstart.ipynb").read_text("utf-8"))
+    cells = ["".join(c["source"]) for c in notebook["cells"] if c["cell_type"] == "code"]
+
+    async def execute():
+        scope = {}
+        for source in cells:
+            if source.startswith("%pip"):
+                continue
+            # Top-level await, as in Jupyter.
+            code = compile(source, "quickstart.ipynb", "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+            result = eval(code, scope)
+            if inspect.isawaitable(result):
+                await result
+        await scope["ask"]("When?", "Rust came out in 1999.")
+        await scope["ask"]("When?", "It maybe did.")
+
+    asyncio.run(execute())
+    out = capsys.readouterr().out
+    assert "user reads: I can't confirm that" in out
+    assert "user reads: It maybe did.\n\n(Note: parts of this answer" in out

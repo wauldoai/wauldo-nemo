@@ -204,12 +204,42 @@ def test_refuse_template_with_attribute_access_does_not_crash():
 
 
 def test_annotation_names_the_actual_problem():
-    weak = run(wauldo_fact_check_action("a", "c", client=FakeClient(fc=_fc("weak", "review", 0.4))))
+    fc = _fc("weak", "review", 0.4, claims=[_claim(False)])
+    weak = run(wauldo_fact_check_action("a", "c", client=FakeClient(fc=fc)))
     assert "weakly supported" in weak["annotation"]
     cfg = RailConfig(thresholds=PolicyThresholds(min_relevance_score=0.7))
     fc = _fc(relevance=_rel(0.2, "off_topic"))
     off = run(wauldo_fact_check_action("a", "c", "q", client=FakeClient(fc=fc), config=cfg))
     assert "may not address your question" in off["annotation"]
+
+
+@pytest.mark.parametrize(
+    ("config", "decision", "note"),
+    [
+        (RailConfig(), "annotate", "no_claims"),
+        (RailConfig(on_no_claims=RailDecision.PASS), "allow", "no_claims"),
+        (RailConfig(on_no_claims=RailDecision.REFUSE), "refuse", "no_claims"),
+        # A stricter policy wins over on_no_claims.
+        (
+            RailConfig(on_no_claims=RailDecision.PASS, thresholds=PolicyThresholds(strict=True)),
+            "refuse",
+            None,
+        ),
+    ],
+)
+def test_nothing_to_check_is_not_weak_support(config, decision, note):
+    client = FakeClient(fc=_fc("weak", "review"))
+    out = run(wauldo_fact_check_action("Hello!", "ctx", client=client, config=config))
+    assert (out["decision"], out["note"]) == (decision, note)
+    if decision == "annotate":
+        assert "nothing in this answer could be checked" in out["annotation"]
+
+
+def test_on_no_claims_never_softens_a_block():
+    config = RailConfig(on_no_claims=RailDecision.PASS)
+    client = FakeClient(fc=_fc("rejected", "block", 1.0))
+    out = run(wauldo_fact_check_action("Hello!", "ctx", client=client, config=config))
+    assert out["decision"] == "refuse"
 
 
 # ── retry config threads to the transport (latency bound on outage) ──────

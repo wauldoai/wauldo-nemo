@@ -45,6 +45,7 @@ _DECISION_TO_STR = {
 
 _NOTE_WEAK = "(Note: parts of this answer are only weakly supported by the sources.)"
 _NOTE_NO_CONTEXT = "(Note: this answer could not be checked against any source.)"
+_NOTE_NO_CLAIMS = "(Note: nothing in this answer could be checked against the sources.)"
 _NOTE_ERROR = "(Note: this answer could not be verified.)"
 _NOTE_OFF_TOPIC = "(Note: this answer may not address your question.)"
 _NOTE_UNDER_CITED = "(Note: parts of this answer are not backed by a cited source.)"
@@ -335,6 +336,16 @@ async def wauldo_fact_check_action(
 
         latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         decision = decide(result, config.thresholds)
+        # Nothing to check is not weak support. Only where the server says
+        # `review` and no threshold of the caller's asked for more.
+        no_claims = (
+            result.total_claims == 0
+            and result.action == "review"
+            and decision == RailDecision.ANNOTATE
+            and config.thresholds.min_relevance_score <= 0.0
+        )
+        if no_claims:
+            decision = config.on_no_claims
         claims = _claims_digest(result.claims)
         relevance = _relevance_digest(result.relevance)
         payload = {
@@ -352,7 +363,7 @@ async def wauldo_fact_check_action(
             # `mode` is what the server ran, not necessarily what was asked;
             # `mode_warning` states its limits.
             "mode_warning": result.mode_warning,
-            "note": None,
+            "note": "no_claims" if no_claims else None,
         }
         if config.thresholds.min_relevance_score > 0.0 and relevance is None:
             # The floor is armed but no score was computed — `decide()` already
@@ -382,7 +393,7 @@ async def wauldo_fact_check_action(
         and result.action == ALLOW
         and result.confidence >= config.thresholds.min_confidence
     )
-    annotation = _NOTE_OFF_TOPIC if off_topic else _NOTE_WEAK
+    annotation = _NOTE_OFF_TOPIC if off_topic else _NOTE_NO_CLAIMS if no_claims else _NOTE_WEAK
     return _finalize(payload, config, request_id, latency_ms, kind, annotation)
 
 
