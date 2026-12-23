@@ -11,3 +11,4 @@ venv/
 .ruff_cache/
 *.env
 .env
+.cache/

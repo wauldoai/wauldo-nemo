@@ -1,22 +1,23 @@
 name: CI & Publish
 
-# Tests run on every push to main + PRs across the full supported Python
-# matrix (3.9–3.12, matching pyproject `requires-python`/classifiers).
-# Publishing happens only on a vX.Y.Z tag, via PyPI Trusted Publishing
-# (OIDC) — no token, no stored secret. One-time PyPI setup: add a GitHub
-# trusted publisher for this repo + this workflow filename (publish.yml).
+# Lint and tests run on every push to main and on PRs. Publishing happens only on
+# a vX.Y.Z tag, via PyPI Trusted Publishing (OIDC): no stored secret. The PyPI
+# publisher is bound to this file name.
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
       - run: pip install ruff==0.14.2 mypy==1.18.2 # pinned so a new release can't redden CI
@@ -24,51 +25,87 @@ jobs:
       - run: ruff format --check
       - run: mypy --strict src/wauldo_nemo
 
+  # Without NeMo Guardrails: the package must import and work on its own.
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e '.[dev]'
       - run: pytest -q
 
-  publish:
-    needs: [lint, test]
-    # Only publish on a version tag — normal pushes/PRs just run the matrix.
-    if: startsWith(github.ref, 'refs/tags/v')
+  # The shipped examples through the real runtime: oldest supported and latest.
+  runtime:
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write # OIDC token for PyPI Trusted Publishing
-      contents: write # checkout + create the GitHub Release (write implies read)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python-version: "3.10", nemoguardrails: "==0.24.1" }
+          - { python-version: "3.11", nemoguardrails: "" }
+          - { python-version: "3.13", nemoguardrails: "" }
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e '.[dev,nemo,otel]' "nemoguardrails${{ matrix.nemoguardrails }}"
+      - run: pytest -q
+
+  # Built apart from the publishing job, so build tools never see its OIDC token.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-
       - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           TAG="${GITHUB_REF_NAME#v}"
           PKG="$(grep -m1 '^version' pyproject.toml | sed -E 's/.*"(.*)".*/\1/')"
           echo "tag=$TAG  pyproject=$PKG"
           test "$TAG" = "$PKG" || { echo "::error::tag $TAG != version $PKG"; exit 1; }
-
-      - name: Build
-        run: |
-          pip install build
-          python -m build
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
+      - run: pip install build==1.6.1 twine==7.0.0
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          generate_release_notes: true # auto notes from commits/PRs since last tag
-          files: dist/* # attach the wheel + sdist to the release page
+          name: dist
+          path: dist/
+
+  publish:
+    needs: [lint, test, runtime, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # OIDC token for PyPI Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@ba38be9e461d3875417946c167d0b5f3d385a247 # v1.14.1
+
+  release:
+    needs: [publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub Release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        with:
+          generate_release_notes: true
+          files: dist/*

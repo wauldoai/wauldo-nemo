@@ -13,9 +13,10 @@ server already decided. The server returns its own recommended `action`
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class RailDecision(IntEnum):
@@ -24,6 +25,19 @@ class RailDecision(IntEnum):
     PASS = 0  # let the response through unchanged
     ANNOTATE = 1  # let it through but flag it as unverified / weak
     REFUSE = 2  # block the response, return a safe fallback instead
+
+
+def check_ratio(name: str, value: Any) -> None:
+    """Reject anything but a number in [0, 1]. A typo such as ``40`` for ``0.4``
+    would otherwise disarm a gate without a word."""
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not is_number or not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be a number between 0 and 1, got {value!r}")
+
+
+def check_decision(name: str, value: Any) -> None:
+    if not isinstance(value, RailDecision):
+        raise ValueError(f"{name} must be a RailDecision, got {value!r}")
 
 
 class FactCheckLike(Protocol):
@@ -63,6 +77,11 @@ class PolicyThresholds:
     on_low_relevance: RailDecision = RailDecision.ANNOTATE
     strict: bool = False
 
+    def __post_init__(self) -> None:
+        for name in ("min_confidence", "max_hallucination_rate", "min_relevance_score"):
+            check_ratio(name, getattr(self, name))
+        check_decision("on_low_relevance", self.on_low_relevance)
+
 
 def _base_decision(action: str) -> RailDecision:
     """Map the server's own recommendation to a rail decision."""
@@ -78,10 +97,11 @@ def decide(result: FactCheckLike, thresholds: PolicyThresholds) -> RailDecision:
     and the configured thresholds. Only escalates, never downgrades."""
     decision = _base_decision(result.action)
 
-    if result.hallucination_rate > thresholds.max_hallucination_rate:
+    # Negated comparisons on purpose: NaN must fail a gate, not slip through it.
+    if not result.hallucination_rate <= thresholds.max_hallucination_rate:
         decision = max(decision, RailDecision.REFUSE)
 
-    if result.confidence < thresholds.min_confidence:
+    if not result.confidence >= thresholds.min_confidence:
         decision = max(decision, RailDecision.ANNOTATE)
 
     if thresholds.min_relevance_score > 0.0:
@@ -93,7 +113,7 @@ def decide(result: FactCheckLike, thresholds: PolicyThresholds) -> RailDecision:
             # Floor demanded but relevance not computed: flag it, never
             # pretend the gate passed.
             decision = max(decision, RailDecision.ANNOTATE)
-        elif score < thresholds.min_relevance_score:
+        elif not score >= thresholds.min_relevance_score:
             decision = max(decision, thresholds.on_low_relevance)
 
     if thresholds.strict and decision == RailDecision.ANNOTATE:

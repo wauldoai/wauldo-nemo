@@ -1,7 +1,9 @@
 """Action tests — no NeMo runtime, a fake async client (no network)."""
 
 import asyncio
+from types import SimpleNamespace
 
+import pytest
 from wauldo import ClaimResult, FactCheckResponse, RelevanceResult, VerifyCitationResponse
 
 from wauldo_nemo import (
@@ -11,6 +13,7 @@ from wauldo_nemo import (
     wauldo_fact_check_action,
     wauldo_verify_citations_action,
 )
+from wauldo_nemo.actions import _resolve_context
 
 
 class FakeClient:
@@ -152,6 +155,93 @@ def test_citation_rail_passes_when_sufficient():
     assert out["decision"] == "allow"
 
 
+def test_citation_of_a_missing_source_is_never_sufficient():
+    vc = VerifyCitationResponse(
+        citation_ratio=1.0,
+        has_sufficient_citations=True,
+        sentence_count=1,
+        citation_count=1,
+        uncited_sentences=[],
+        phantom_count=1,
+        processing_time_ms=1,
+    )
+    out = run(wauldo_verify_citations_action("answer [9]", client=FakeClient(vc=vc)))
+    assert out["decision"] == "annotate"
+
+
+# ── context and message coercion ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        ("text", "text"),
+        (["a", "b"], "a\n\nb"),
+        ([{"title": "t", "body": "a"}, {"content": "b"}], "a\n\nb"),
+        ((SimpleNamespace(page_content="a"), SimpleNamespace(text="b")), "a\n\nb"),
+        ([None, 5, "a"], "a"),
+        ("$relevant_chunks", None),
+        ("$5 is the fee", "$5 is the fee"),
+        ([], None),
+        (None, None),
+    ],
+)
+def test_context_coercion(chunks, expected):
+    assert _resolve_context(chunks, None) == expected
+    assert _resolve_context(None, {"relevant_chunks": chunks}) == expected
+
+
+def test_empty_message_has_nothing_to_verify():
+    out = run(wauldo_fact_check_action(" ", "ctx", client=FakeClient()))
+    assert (out["decision"], out["note"]) == ("allow", "empty_message")
+
+
+def test_refuse_template_with_attribute_access_does_not_crash():
+    fc = _fc(verdict="rejected", action="block", halluc=1.0, claims=[_claim(False)])
+    cfg = RailConfig(refuse_template="{evidence.nope}")
+    out = run(wauldo_fact_check_action("x", "ctx", client=FakeClient(fc=fc), config=cfg))
+    assert out["decision"] == "refuse" and out["refuse_message"] is None
+
+
+def test_annotation_names_the_actual_problem():
+    fc = _fc("weak", "review", 0.4, claims=[_claim(False)])
+    weak = run(wauldo_fact_check_action("a", "c", client=FakeClient(fc=fc)))
+    assert "weakly supported" in weak["annotation"]
+    cfg = RailConfig(thresholds=PolicyThresholds(min_relevance_score=0.7))
+    fc = _fc(relevance=_rel(0.2, "off_topic"))
+    off = run(wauldo_fact_check_action("a", "c", "q", client=FakeClient(fc=fc), config=cfg))
+    assert "may not address your question" in off["annotation"]
+
+
+@pytest.mark.parametrize(
+    ("config", "decision", "note"),
+    [
+        (RailConfig(), "annotate", "no_claims"),
+        (RailConfig(on_no_claims=RailDecision.PASS), "allow", "no_claims"),
+        (RailConfig(on_no_claims=RailDecision.REFUSE), "refuse", "no_claims"),
+        # A stricter policy wins over on_no_claims.
+        (
+            RailConfig(on_no_claims=RailDecision.PASS, thresholds=PolicyThresholds(strict=True)),
+            "refuse",
+            None,
+        ),
+    ],
+)
+def test_nothing_to_check_is_not_weak_support(config, decision, note):
+    client = FakeClient(fc=_fc("weak", "review"))
+    out = run(wauldo_fact_check_action("Hello!", "ctx", client=client, config=config))
+    assert (out["decision"], out["note"]) == (decision, note)
+    if decision == "annotate":
+        assert "nothing in this answer could be checked" in out["annotation"]
+
+
+def test_on_no_claims_never_softens_a_block():
+    config = RailConfig(on_no_claims=RailDecision.PASS)
+    client = FakeClient(fc=_fc("rejected", "block", 1.0))
+    out = run(wauldo_fact_check_action("Hello!", "ctx", client=client, config=config))
+    assert out["decision"] == "refuse"
+
+
 # ── retry config threads to the transport (latency bound on outage) ──────
 
 
@@ -159,11 +249,11 @@ def test_client_from_env_applies_retry_config(monkeypatch):
     """A guardrail must fail fast: the RailConfig retry knobs reach the SDK
     transport so `timeout` is the real upper bound on outage latency, not
     `retries × backoff`."""
-    from wauldo_nemo.actions import _client_from_env
+    from wauldo_nemo._clients import client_from_env
 
     monkeypatch.setenv("WAULDO_BASE_URL", "http://x")
     monkeypatch.setenv("WAULDO_API_KEY", "k")
-    client = _client_from_env(RailConfig(max_retries=1, retry_backoff=0.5))
+    client = client_from_env(RailConfig(max_retries=1, retry_backoff=0.5))
     transport = getattr(client, "_transport", None)
     assert transport is not None
     assert transport.max_retries == 1
@@ -198,6 +288,7 @@ def test_shadow_mode_never_blocks_but_keeps_verdict():
     # user is never blocked...
     assert out["decision"] == "allow"
     assert out["shadowed"] is True
+    assert out["original_decision"] == "refuse"
     # ...but the real verdict + evidence stay visible for logging/observers.
     assert out["verdict"] == "rejected"
     assert out["hallucination_rate"] == 1.0
@@ -331,8 +422,6 @@ def test_degraded_payload_carries_relevance_key():
 
 
 def test_action_result_exposes_wauldo_relevance_context_update():
-    import pytest
-
     pytest.importorskip("nemoguardrails")
     from wauldo_nemo.actions import _action_result
 

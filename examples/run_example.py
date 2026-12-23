@@ -1,34 +1,26 @@
 """Run the Wauldo rails inside NeMo Guardrails against the live API.
 
-⚠️ Wauldo is the OUTPUT RAIL, not the main generation LLM (its guard rejects
-NeMo's dialog meta-prompts with 403 security_violation). Keep a standard
-provider as `main`.
-
-`verify_only()` drives the rails through NeMo's real runtime (action
-dispatcher) on fixed inputs — needs only `WAULDO_API_KEY`, no generation LLM.
-`full_pipeline()` is the production shape (OpenAI main + Wauldo output rail).
-
     pip install 'wauldo-nemo[nemo]'
-    export WAULDO_API_KEY=tig_live_...
+    export WAULDO_API_KEY=wld_live_...
     python examples/run_example.py
+
+`verify_only()` runs the rail on fixed answers through NeMo's runtime and needs
+no generation LLM. With OPENAI_API_KEY set, `full_pipeline()` also runs a real
+generate-then-verify turn.
 """
 
 import asyncio
 import os
+from pathlib import Path
 
 from nemoguardrails import LLMRails, RailsConfig
 
-from wauldo_nemo import RailConfig, register
-
-CONFIG = "examples/config"
+# The rails are registered by config.py, which NeMo loads with the folder.
+CONFIG = str(Path(__file__).parent / "config")
 CONTEXT = "Rust was first released in 2010 by Mozilla Research. The capital of France is Paris."
 
 
-async def verify_only() -> None:
-    os.environ.setdefault("OPENAI_API_KEY", "sk-not-used-by-verify-only")
-    rails = LLMRails(RailsConfig.from_path(CONFIG))
-    register(rails, config=RailConfig())
-
+async def verify_only(rails: LLMRails) -> None:
     cases = [
         ("Rust was first released in 1999 by Google.", "hallucinated"),
         ("Rust was first released in 2010 by Mozilla Research.", "grounded"),
@@ -37,34 +29,37 @@ async def verify_only() -> None:
         result, _ = await rails.runtime.action_dispatcher.execute_action(
             "wauldo_fact_check", {"bot_message": answer, "source_context": CONTEXT}
         )
-        # Called directly (outside a flow), the dispatcher hands back the raw
-        # ActionResult; the verdict payload lives in .return_value.
-        result = getattr(result, "return_value", result)
+        verdict = result.return_value
         print(
-            f"[{label}] decision={result['decision']} "
-            f"verdict={result['verdict']} halluc={result['hallucination_rate']:.2f}"
+            f"[{label}] decision={verdict['decision']} verdict={verdict['verdict']} "
+            f"halluc={verdict['hallucination_rate']:.2f} note={verdict['note']}"
         )
-        for c in result["claims"]:
-            if not c["supported"]:
-                print(f"    ✗ {c['text']!r}  evidence={c['evidence']!r} reason={c['reason']}")
+        for claim in verdict["claims"]:
+            if not claim["supported"]:
+                print(f"    ✗ {claim['text']!r}")
+                print(f"      evidence={claim['evidence']!r} reason={claim['reason']}")
 
 
-async def full_pipeline() -> None:
-    rails = LLMRails(RailsConfig.from_path(CONFIG))
-    register(rails, config=RailConfig(timeout=8.0))
+async def full_pipeline(rails: LLMRails) -> None:
     response = await rails.generate_async(
-        messages=[{"role": "user", "content": "When was Rust first released?"}]
+        messages=[
+            {"role": "context", "content": {"relevant_chunks": CONTEXT}},
+            {"role": "user", "content": "When was Rust first released?"},
+        ]
     )
-    print("full_pipeline →", response)
+    print("[full pipeline]", response["content"])
 
 
 async def main() -> None:
-    await verify_only()
-    key = os.environ.get("OPENAI_API_KEY", "")
-    if key.startswith("sk-") and key != "sk-not-used-by-verify-only":
-        await full_pipeline()
+    has_llm = "OPENAI_API_KEY" in os.environ
+    # NeMo's OpenAI client wants a key even when it is never called.
+    os.environ.setdefault("OPENAI_API_KEY", "not-used")
+    rails = LLMRails(RailsConfig.from_path(CONFIG))
+    await verify_only(rails)
+    if has_llm:
+        await full_pipeline(rails)
     else:
-        print("(set OPENAI_API_KEY to also run the full generate→gate pipeline)")
+        print("(set OPENAI_API_KEY to also run a full generate-then-verify turn)")
 
 
 if __name__ == "__main__":

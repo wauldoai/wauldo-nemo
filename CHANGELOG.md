@@ -2,6 +2,54 @@
 
 All notable changes to wauldo-nemo.
 
+## [0.5.0] - Unreleased
+
+Makes the rail dependable in the real NeMo Guardrails runtime. **Update your
+`rails.co` when upgrading** (see the first two fixes).
+
+### Fixed
+- **Annotating erased the answer.** The example flow used `bot inform ...`, which
+  replaces the message, so users received only the note. The flow now appends
+  `$result.annotation` to `$bot_message`.
+- **The literal text `$relevant_chunks` was sent as the source** when the variable
+  was unset. It now counts as missing context, and the example flow no longer
+  passes it.
+- **The rail stopped blocking when used from several event loops** (threads,
+  `asyncio.run()` per request): the shared HTTP session failed and `on_error=PASS`
+  let every answer through. There is now one client per event loop.
+- **Streaming**: the actions rejected the arguments NeMo passes, so streamed
+  answers ended in an error.
+- **Knowledge base**: without dialog flows NeMo does not publish the chunks of the
+  `kb/` folder, and answers went unchecked. The rail now looks them up.
+- `timeout` below 1 second disabled the timeout. With retries, `Retry-After` could
+  exceed any bound; the whole call now has a deadline.
+- `bot $result.refuse_message` looped, as the refusal was itself checked.
+- NaN scores passed every threshold, and citations of sources that do not exist
+  passed the citation rail.
+- Logs could contain claims, evidence or API response bodies.
+
+### Added
+- `RailConfig.on_rejected`, and `rejected:http_<status>` / `error:http_<status>`
+  notes.
+- `RailConfig.on_no_claims`, a `no_claims` note, and its own annotation when an
+  answer states nothing to check (a greeting, "I don't know").
+- `examples/quickstart.ipynb`, a notebook that needs no generation LLM.
+- `annotation`, `original_decision`, `mode` and `mode_warning` in the payload.
+- `examples/config/config.py`, which makes `nemoguardrails chat` and `server` work,
+  and a Colang 2.x example.
+- Tests of the examples through the real runtime, and `benchmarks/verdicts.py`.
+
+### Changed
+- **HTTP 4xx responses other than 408 and 429 are refused by default**
+  (`on_rejected`). They used to follow `on_error`, so a wrong key silently disabled
+  verification.
+- **`register()` raises `ValueError` without a usable `WAULDO_API_KEY`** or with a
+  malformed `WAULDO_BASE_URL`, and when given both `config` and `thresholds`.
+- `RailConfig` and `PolicyThresholds` reject invalid values.
+- A verdict that cannot be parsed is at least annotated.
+- Requires Python 3.10+, `wauldo>=0.25.1` and, for the `nemo` extra,
+  `nemoguardrails>=0.24.1,<0.27`.
+
 ## [0.4.0] - 2026-06-11
 
 Relevance gating — catch off-topic-but-true answers. No breaking changes;

@@ -12,3 +12,11 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+
+  # Tells us when a new NeMo Guardrails falls outside the tested range.
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "deps"
